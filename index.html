@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Сборщик монет</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #0b1220; color: #f8fafc; font-family: Arial, sans-serif;
+      overflow: hidden; display: flex; align-items: center; justify-content: center;
+    }
+    #wrap {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+    }
+    canvas {
+      max-width: 100%; max-height: 100%; width: 100%; height: 100%;
+      object-fit: contain; touch-action: none; background: #14532d;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.55);
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="1280" height="720"></canvas>
+  </div>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
+
+    const W = 1280, H = 720;
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    const SAVE_KEY = 'coin_collector_pwa_save_v1';
+    const WEAPONS = [
+      { id: 'pistol', name: 'Пистолет', price: 0, ammo: 12, dmg: 24, cd: 0.18, speed: 780, oneShot: false, color: '#facc15' },
+      { id: 'ak47', name: 'АК-47', price: 1000, ammo: 30, dmg: 30, cd: 0.10, speed: 880, oneShot: false, color: '#fb923c' },
+      { id: 'awp', name: 'AWP', price: 10000, ammo: 5, dmg: 99999, cd: 0.72, speed: 1500, oneShot: true, color: '#38bdf8' },
+    ];
+    const SKINS = [
+      { id: 'classic', name: 'Классика', price: 0, body: '#3b82f6', accent: '#93c5fd', style: 'ring' },
+      { id: 'emerald', name: 'Изумруд', price: 15, body: '#10b981', accent: '#6ee7b7', style: 'ring' },
+      { id: 'crimson', name: 'Рубин', price: 30, body: '#ef4444', accent: '#fca5a5', style: 'core' },
+      { id: 'violet', name: 'Неон', price: 50, body: '#8b5cf6', accent: '#c4b5fd', style: 'aura' },
+      { id: 'gold', name: 'Золото', price: 80, body: '#f59e0b', accent: '#fde68a', style: 'crown' },
+      { id: 'shadow', name: 'Тень', price: 120, body: '#1e293b', accent: '#94a3b8', style: 'aura' },
+      { id: 'cyber', name: 'Кибер', price: 150, body: '#06b6d4', accent: '#a5f3fc', style: 'cross' },
+      { id: 'magma', name: 'Магма', price: 190, body: '#ea580c', accent: '#fed7aa', style: 'core' },
+      { id: 'arctic', name: 'Арктика', price: 230, body: '#bae6fd', accent: '#ffffff', style: 'ring' },
+      { id: 'toxic', name: 'Токсин', price: 270, body: '#65a30d', accent: '#d9f99d', style: 'aura' },
+      { id: 'sakura', name: 'Сакура', price: 320, body: '#f472b6', accent: '#fbcfe8', style: 'crown' },
+      { id: 'celestial', name: 'Космос', price: 400, body: '#312e81', accent: '#facc15', style: 'star' },
+    ];
+
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
+    function circleRect(cx, cy, cr, r) {
+      const nx = clamp(cx, r.x, r.x + r.w);
+      const ny = clamp(cy, r.y, r.y + r.h);
+      return (cx - nx) ** 2 + (cy - ny) ** 2 < cr * cr;
+    }
+    function segRect(x1, y1, x2, y2, r) {
+      for (let i = 1; i <= 14; i++) {
+        const t = i / 14;
+        const px = x1 + (x2 - x1) * t, py = y1 + (y2 - y1) * t;
+        if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) return true;
+      }
+      return false;
+    }
+
+    // Web Audio синтезатор
+    let audioCtx = null;
+    function beep(freq = 600, dur = 0.08, type = 'sine', vol = 0.08) {
+      if (game.muted) return;
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.type = type;
+        o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        g.gain.setValueAtTime(vol, audioCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start(); o.stop(audioCtx.currentTime + dur);
+      } catch (_) {}
+    }
+
+    const saveDefault = { best: 0, coins: 0, owned: ['classic'], skin: 'classic', ownedWeapons: ['pistol'], weapon: 'pistol' };
+    function loadSave() {
+      try { return Object.assign({}, saveDefault, JSON.parse(localStorage.getItem(SAVE_KEY) || '{}')); }
+      catch (_) { return Object.assign({}, saveDefault); }
+    }
+    function writeSave(d) {
+      try { localStorage.setItem(SAVE_KEY, JSON.stringify(d)); } catch (_) {}
+    }
+
+    const game = {
+      data: loadSave(),
+      state: 'menu',
+      level: 1,
+      score: 0,
+      combo: 1,
+      comboTimer: 0,
+      endless: false,
+      muted: false,
+      autoFire: true,
+      showRadar: true,
+      px: W * 0.5, py: H * 0.75, pr: 18,
+      hp: 100, maxHp: 100,
+      aim: 0, recoil: 0, flash: 0,
+      ammo: 12, maxAmmo: 12, fireCd: 0, reloadTimer: 0, invuln: 0,
+      dashCd: 0, dashTimer: 0, dashVx: 0, dashVy: 0,
+      shieldCd: 0, shieldTimer: 0,
+      novaCd: 0, novaFx: 0,
+      walls: [], gates: [], trees: [], obstacles: [], solid: [],
+      coins: [], enemies: [], respawns: [], bullets: [], particles: [], alerts: [],
+      keys: {},
+      leftStick: { active: false, id: null, bx: 140, by: H - 140, x: 140, y: H - 140, vx: 0, vy: 0, mag: 0 },
+      rightStick: { active: false, id: null, bx: W - 140, by: H - 140, x: W - 140, y: H - 140, vx: 0, vy: 0, mag: 0 },
+    };
+
+    function getWeapon() { return WEAPONS.find(w => w.id === game.data.weapon) || WEAPONS[0]; }
+    function getSkin() { return SKINS.find(s => s.id === game.data.skin) || SKINS[0]; }
+    function syncWeapon(refill = true) {
+      const w = getWeapon();
+      game.maxAmmo = w.ammo;
+      if (refill) game.ammo = w.ammo;
+    }
+
+    function buildLevel(lvl) {
+      game.level = lvl;
+      game.bullets = []; game.particles = []; game.respawns = []; game.alerts = [];
+      game.px = W * 0.5; game.py = H * 0.78;
+      game.hp = Math.min(game.maxHp, game.hp + 20);
+      syncWeapon(true);
+      game.reloadTimer = 0;
+
+      game.walls = [
+        { x: 280, y: 220, w: 144, h: 36 },
+        { x: W - 424, y: 220, w: 144, h: 36 },
+        { x: 568, y: 340, w: 144, h: 36 },
+        { x: 280, y: 490, w: 144, h: 36 },
+        { x: W - 424, y: 490, w: 144, h: 36 },
+      ];
+      game.trees = [
+        { x: 145, y: 190, r: 26 }, { x: W - 145, y: 190, r: 26 },
+        { x: 145, y: 535, r: 26 }, { x: W - 145, y: 535, r: 26 },
+      ];
+      game.gates = [
+        { x: 454, y: 290, w: 72, h: 36 },
+        { x: W - 526, y: 290, w: 72, h: 36 },
+      ];
+      const treeBoxes = game.trees.map(t => ({ x: t.x - 22, y: t.y - 14, w: 44, h: 32 }));
+      game.solid = [...game.walls, ...treeBoxes];
+      game.obstacles = [...game.solid, ...game.gates];
+
+      game.coins = [];
+      const count = 10 + lvl * 2;
+      for (let i = 0; i < count; i++) {
+        let cx = 120 + Math.random() * (W - 240);
+        let cy = 120 + Math.random() * (H - 220);
+        game.coins.push({ x: cx, y: cy, r: 14, ruby: i % 5 === 4, w: Math.random() * 6.28 });
+      }
+
+      game.enemies = [];
+      if (lvl === 20 && !game.endless) {
+        game.enemies.push(makeEnemy(W * 0.5, 230, lvl, 'emperor'));
+      } else if (lvl === 10 && !game.endless) {
+        game.enemies.push(makeEnemy(W * 0.5, 230, lvl, 'king'));
+      } else {
+        const n = Math.min(9, 2 + Math.floor(lvl * 0.7));
+        for (let i = 0; i < n; i++) {
+          game.enemies.push(makeEnemy(180 + Math.random() * (W - 360), 130 + Math.random() * 180, lvl, 'slime'));
+        }
+      }
+    }
+
+    function makeEnemy(x, y, lvl, kind) {
+      const isKing = kind === 'king', isEmp = kind === 'emperor';
+      const hp = isEmp ? 1200 + lvl * 40 : (isKing ? 520 + lvl * 30 : 45 + lvl * 8);
+      return {
+        x, y, kind, isBoss: isKing || isEmp,
+        r: isEmp ? 58 : (isKing ? 50 : 20),
+        hp, maxHp: hp, phase: 1,
+        speed: isEmp ? 115 : (isKing ? 98 : 84 + lvl * 4),
+        state: 'patrol', tx: x, ty: y, hx: x, hy: y,
+        vision: isEmp || isKing ? 440 : 240,
+        cd: 1.2, flash: 0, searchTimer: 0, wobble: Math.random() * 6.28
+      };
+    }
+
+    function startGame(lvl = 1) {
+      game.endless = lvl > 20;
+      game.score = 0; game.combo = 1; game.hp = 100;
+      game.dashCd = game.shieldCd = game.novaCd = 0;
+      game.shieldTimer = game.dashTimer = game.novaFx = 0;
+      buildLevel(lvl);
+      game.state = 'playing';
+    }
+
+    function startReload() {
+      if (game.reloadTimer <= 0 && game.ammo < game.maxAmmo) {
+        game.reloadTimer = 1.0;
+        beep(380, 0.12, 'triangle', 0.08);
+      }
+    }
+
+    function shoot() {
+      if (game.reloadTimer > 0 || game.fireCd > 0) return;
+      if (game.ammo <= 0) { startReload(); return; }
+      const w = getWeapon();
+      game.ammo--;
+      game.fireCd = w.cd;
+      game.recoil = w.id === 'awp' ? 14 : (w.id === 'ak47' ? 5 : 7);
+      game.flash = 0.06;
+      const mx = game.px + Math.cos(game.aim) * 34;
+      const my = game.py + Math.sin(game.aim) * 34;
+      game.bullets.push({
+        x: mx, y: my,
+        vx: Math.cos(game.aim) * w.speed, vy: Math.sin(game.aim) * w.speed,
+        fromPlayer: true, dmg: w.dmg, oneShot: w.oneShot, color: w.color, life: 1.35
+      });
+      beep(w.id === 'awp' ? 190 : 520, 0.07, 'sawtooth', 0.07);
+      if (game.ammo === 0) startReload();
+    }
+
+    function activateDash() {
+      if (game.dashCd > 0 || game.state !== 'playing') return;
+      game.dashCd = 2.6; game.dashTimer = 0.18; game.invuln = Math.max(game.invuln, 0.25);
+      game.dashVx = Math.cos(game.aim); game.dashVy = Math.sin(game.aim);
+      beep(780, 0.1, 'sine', 0.09);
+    }
+    function activateShield() {
+      if (game.shieldCd > 0 || game.state !== 'playing') return;
+      game.shieldCd = 8.0; game.shieldTimer = 3.0;
+      beep(640, 0.18, 'triangle', 0.09);
+    }
+    function activateNova() {
+      if (game.novaCd > 0 || game.state !== 'playing') return;
+      game.novaCd = 6.5; game.novaFx = 0.4;
+      beep(240, 0.22, 'square', 0.08);
+      for (let i = game.enemies.length - 1; i >= 0; i--) {
+        const e = game.enemies[i];
+        if (dist(game.px, game.py, e.x, e.y) <= 235 + e.r) {
+          e.hp -= 65; e.flash = 0.18;
+          if (e.hp <= 0) killEnemy(i);
+        }
+      }
+      game.bullets = game.bullets.filter(b => b.fromPlayer || dist(game.px, game.py, b.x, b.y) > 235);
+    }
+
+    function killEnemy(idx) {
+      const e = game.enemies[idx];
+      game.enemies.splice(idx, 1);
+      if (e.kind === 'emperor') {
+        game.score += 1500; game.data.coins += 250;
+        game.data.best = Math.max(game.data.best, game.score);
+        writeSave(game.data); game.state = 'victory';
+      } else if (e.kind === 'king') {
+        game.score += 500; game.data.coins += 60;
+        game.data.best = Math.max(game.data.best, game.score);
+        writeSave(game.data); game.state = 'levelclear';
+      } else {
+        game.score += 35; game.data.coins += 3;
+        game.respawns.push({ timer: 5, x: 120 + Math.random() * (W - 240), y: 130 + Math.random() * (H - 220) });
+      }
+    }
+
+    function damagePlayer(dmg) {
+      if (game.shieldTimer > 0 || game.invuln > 0) return;
+      game.hp = Math.max(0, game.hp - dmg);
+      game.invuln = 0.7; game.combo = 1;
+      beep(150, 0.14, 'sawtooth', 0.1);
+      if (game.hp <= 0) {
+        game.data.best = Math.max(game.data.best, game.score);
+        writeSave(game.data); game.state = 'gameover';
+      }
+    }
+
+    function abilityRects() {
+      return [
+        { x: W - 340, y: H - 96, w: 68, h: 68 },
+        { x: W - 260, y: H - 96, w: 68, h: 68 },
+        { x: W - 180, y: H - 96, w: 68, h: 68 },
+      ];
+    }
+
+    function toGameCoords(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: (clientX - rect.left) * (W / rect.width), y: (clientY - rect.top) * (H / rect.height) };
+    }
+
+    function update(dt) {
+      if (game.state !== 'playing') return;
+      game.fireCd = Math.max(0, game.fireCd - dt);
+      game.invuln = Math.max(0, game.invuln - dt);
+      game.dashCd = Math.max(0, game.dashCd - dt);
+      game.shieldCd = Math.max(0, game.shieldCd - dt);
+      game.shieldTimer = Math.max(0, game.shieldTimer - dt);
+      game.novaCd = Math.max(0, game.novaCd - dt);
+      game.novaFx = Math.max(0, game.novaFx - dt);
+      game.recoil = Math.max(0, game.recoil - dt * 36);
+      game.flash = Math.max(0, game.flash - dt);
+      game.alerts = game.alerts.filter(a => (a.r += 420 * dt, (a.life -= dt) > 0));
+      if (game.comboTimer > 0 && (game.comboTimer -= dt) <= 0) game.combo = 1;
+      if (game.reloadTimer > 0 && (game.reloadTimer -= dt) <= 0) { game.ammo = game.maxAmmo; game.reloadTimer = 0; }
+
+      let kx = (game.keys['KeyD'] || game.keys['ArrowRight'] ? 1 : 0) - (game.keys['KeyA'] || game.keys['ArrowLeft'] ? 1 : 0);
+      let ky = (game.keys['KeyS'] || game.keys['ArrowDown'] ? 1 : 0) - (game.keys['KeyW'] || game.keys['ArrowUp'] ? 1 : 0);
+      let mvx = kx, mvy = ky;
+      if (kx || ky) { const l = Math.hypot(kx, ky); mvx /= l; mvy /= l; }
+      else if (game.leftStick.active) { mvx = game.leftStick.vx; mvy = game.leftStick.vy; }
+
+      let spd = 285;
+      if (game.dashTimer > 0) { game.dashTimer = Math.max(0, game.dashTimer - dt); mvx = game.dashVx; mvy = game.dashVy; spd = 860; }
+      const ox = game.px, oy = game.py;
+      game.px = clamp(game.px + mvx * spd * dt, 44, W - 44);
+      if (game.obstacles.some(r => circleRect(game.px, game.py, game.pr, r))) game.px = ox;
+      game.py = clamp(game.py + mvy * spd * dt, 82, H - 44);
+      if (game.obstacles.some(r => circleRect(game.px, game.py, game.pr, r))) game.py = oy;
+
+      if (game.rightStick.active && game.rightStick.mag > 0.1) {
+        game.aim = Math.atan2(game.rightStick.vy, game.rightStick.vx);
+        if (game.rightStick.mag > 0.45) shoot();
+      } else if (game.autoFire && game.enemies.length) {
+        const near = game.enemies.reduce((a, b) => dist(game.px, game.py, a.x, a.y) < dist(game.px, game.py, b.x, b.y) ? a : b);
+        if (dist(game.px, game.py, near.x, near.y) <= 380) {
+          game.aim = Math.atan2(near.y - game.py, near.x - game.px);
+          shoot();
+        }
+      }
+      if (game.keys['Space']) shoot();
+
+      game.coins = game.coins.filter(c => {
+        c.w += dt * 4.5;
+        if (dist(game.px, game.py, c.x, c.y) <= game.pr + c.r) {
+          const val = c.ruby ? 3 : 1;
+          game.score += val * 10 * game.combo;
+          game.data.coins += val;
+          game.combo = Math.min(8, game.combo + 1);
+          game.comboTimer = 3;
+          beep(c.ruby ? 1240 : 880, 0.08, 'sine', 0.07);
+          return false;
+        }
+        return true;
+      });
+
+      game.respawns = game.respawns.filter(sp => {
+        if ((sp.timer -= dt) <= 0) { game.enemies.push(makeEnemy(sp.x, sp.y, game.level, 'slime')); return false; }
+        return true;
+      });
+
+      for (const e of game.enemies) {
+        e.wobble += dt * 6; e.flash = Math.max(0, e.flash - dt); e.cd = Math.max(0, e.cd - dt);
+        if (e.kind === 'emperor') e.phase = e.hp <= e.maxHp * 0.33 ? 3 : (e.hp <= e.maxHp * 0.66 ? 2 : 1);
+        else if (e.kind === 'king') e.phase = e.hp <= e.maxHp * 0.5 ? 2 : 1;
+
+        const prev = e.state;
+        const canSee = dist(e.x, e.y, game.px, game.py) <= e.vision && !game.obstacles.some(r => segRect(e.x, e.y, game.px, game.py, r));
+        if (canSee) { e.state = 'chase'; e.tx = game.px; e.ty = game.py; e.searchTimer = 4; }
+        else if (e.state === 'chase') e.state = 'search';
+        if (e.state === 'chase' && prev !== 'chase') {
+          game.alerts.push({ x: e.x, y: e.y, r: 24, life: 0.65 });
+          for (const ally of game.enemies) {
+            if (ally !== e && ally.state !== 'chase') { ally.state = 'search'; ally.tx = game.px; ally.ty = game.py; ally.searchTimer = 5; }
+          }
+        }
+        if (e.state === 'search' && (e.searchTimer -= dt) <= 0) e.state = 'patrol';
+        const dx = e.tx - e.x, dy = e.ty - e.y, dd = Math.hypot(dx, dy);
+        if (dd > 6) {
+          const sp = e.speed * (e.state === 'chase' ? 1.3 : 0.65);
+          const ex = e.x, ey = e.y;
+          e.x = clamp(e.x + (dx / dd) * sp * dt, 48, W - 48);
+          if (game.obstacles.some(r => circleRect(e.x, e.y, e.r, r))) e.x = ex;
+          e.y = clamp(e.y + (dy / dd) * sp * dt, 86, H - 48);
+          if (game.obstacles.some(r => circleRect(e.x, e.y, e.r, r))) e.y = ey;
+        }
+        if (e.isBoss && e.cd <= 0) {
+          e.cd = e.kind === 'emperor' ? (e.phase === 3 ? 1.0 : 1.5) : (e.phase === 2 ? 1.4 : 2.1);
+          const base = Math.atan2(game.py - e.y, game.px - e.x);
+          const cnt = e.kind === 'emperor' ? 8 : 5;
+          for (let i = 0; i < cnt; i++) {
+            const a = base + (i - (cnt - 1) / 2) * 0.24;
+            game.bullets.push({ x: e.x, y: e.y, vx: Math.cos(a) * 330, vy: Math.sin(a) * 330, fromPlayer: false, dmg: 14, color: '#f43f5e', life: 2.5 });
+          }
+        }
+        if (dist(game.px, game.py, e.x, e.y) <= game.pr + e.r) damagePlayer(e.isBoss ? 22 : 14);
+      }
+
+      game.bullets = game.bullets.filter(b => {
+        if ((b.life -= dt) <= 0) return false;
+        b.x += b.vx * dt; b.y += b.vy * dt;
+        if (b.x < 30 || b.x > W - 30 || b.y < 68 || b.y > H - 30) return false;
+        if (game.solid.some(r => b.x >= r.x && b.x <= r.x + r.w && b.y >= r.y && b.y <= r.y + r.h)) return false;
+        if (b.fromPlayer) {
+          for (let i = 0; i < game.enemies.length; i++) {
+            const e = game.enemies[i];
+            if (dist(b.x, b.y, e.x, e.y) <= e.r + 6) {
+              e.hp -= b.dmg; e.flash = 0.12;
+              if (e.hp <= 0) killEnemy(i);
+              return false;
+            }
+          }
+        } else if (dist(b.x, b.y, game.px, game.py) <= game.pr + 6) {
+          damagePlayer(b.dmg); return false;
+        }
+        return true;
+      });
+
+      if (!game.coins.length && game.state === 'playing') {
+        game.data.best = Math.max(game.data.best, game.score);
+        writeSave(game.data);
+        if (game.level === 9 && !game.endless) { buildLevel(10); }
+        else if (game.level === 19 && !game.endless) { buildLevel(20); }
+        else { game.state = 'levelclear'; }
+      }
+    }
+
+    function drawSkin(cx, cy, r, skin) {
+      ctx.save();
+      ctx.fillStyle = '#0f172a'; ctx.beginPath(); ctx.arc(cx, cy, r + 3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = skin.body; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = skin.accent; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, Math.max(4, r - 6), 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawHeldWeapon(bx, by) {
+      const w = getWeapon();
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(game.aim);
+      const flip = Math.cos(game.aim) < 0 ? -1 : 1;
+      ctx.scale(1, flip);
+      const len = w.id === 'awp' ? 42 : (w.id === 'ak47' ? 32 : 22);
+      const thick = w.id === 'awp' ? 6 : 7;
+      ctx.fillStyle = '#334155'; ctx.fillRect(6, -thick / 2, len, thick);
+      ctx.fillStyle = w.color; ctx.fillRect(10, -2, len - 8, 4);
+      if (game.flash > 0) {
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath(); ctx.moveTo(len + 6, 0); ctx.lineTo(len + 24, -10); ctx.lineTo(len + 24, 10); ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = getSkin().body;
+      ctx.beginPath(); ctx.arc(12, 5, 6, 0, Math.PI * 2); ctx.arc(20, -4, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    function draw() {
+      ctx.fillStyle = '#166534'; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = '#4ade80'; ctx.lineWidth = 2; ctx.strokeRect(28, 66, W - 56, H - 94);
+
+      for (const r of game.walls) { ctx.fillStyle = '#475569'; ctx.fillRect(r.x, r.y, r.w, r.h); ctx.strokeStyle = '#94a3b8'; ctx.strokeRect(r.x, r.y, r.w, r.h); }
+      for (const g of game.gates) { ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.fillRect(g.x, g.y, g.w, g.h); ctx.strokeStyle = '#7dd3fc'; ctx.strokeRect(g.x, g.y, g.w, g.h); }
+      for (const t of game.trees) {
+        ctx.fillStyle = '#5c3a21'; ctx.fillRect(t.x - 8, t.y + 4, 16, 22);
+        ctx.fillStyle = '#15803d'; ctx.beginPath(); ctx.arc(t.x, t.y - 8, 32, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.arc(t.x - 6, t.y - 14, 20, 0, Math.PI * 2); ctx.fill();
+      }
+
+      for (const c of game.coins) {
+        ctx.fillStyle = c.ruby ? '#f43f5e' : '#facc15';
+        ctx.strokeStyle = '#78350f'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+
+      for (const a of game.alerts) {
+        ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(a.x, a.y, a.r, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      for (const e of game.enemies) {
+        ctx.fillStyle = e.flash > 0 ? '#ffffff' : (e.kind === 'emperor' ? '#581c87' : (e.kind === 'king' ? '#9333ea' : (e.state === 'chase' ? '#ef4444' : '#22c55e')));
+        ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#0f172a'; ctx.fillRect(e.x - 36, e.y - e.r - 16, 72, 8);
+        ctx.fillStyle = '#ef4444'; ctx.fillRect(e.x - 36, e.y - e.r - 16, 72 * clamp(e.hp / e.maxHp, 0, 1), 8);
+      }
+
+      const bx = game.px - Math.cos(game.aim) * game.recoil;
+      const by = game.py - Math.sin(game.aim) * game.recoil;
+      if (game.novaFx > 0) {
+        ctx.strokeStyle = '#facc15'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.arc(game.px, game.py, (1 - game.novaFx / 0.4) * 235, 0, Math.PI * 2); ctx.stroke();
+      }
+      drawSkin(bx, by, game.pr, getSkin());
+      drawHeldWeapon(bx, by);
+      if (game.shieldTimer > 0) { ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(game.px, game.py, game.pr + 12, 0, Math.PI * 2); ctx.stroke(); }
+
+      for (const b of game.bullets) { ctx.fillStyle = b.color; ctx.beginPath(); ctx.arc(b.x, b.y, b.oneShot ? 8 : 6, 0, Math.PI * 2); ctx.fill(); }
+
+      // HUD
+      ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, 46);
+      ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 18px Arial';
+      const ammoTxt = game.reloadTimer > 0 ? 'RELOAD...' : `${game.ammo}/${game.maxAmmo}`;
+      ctx.fillText(`Ур.${game.level}/20  |  Очки:${game.score}  |  🪙${game.data.coins}  |  HP:${game.hp}  |  🔫${getWeapon().name} ${ammoTxt}`, 16, 29);
+
+      const topBtns = [
+        { x: W - 268, y: 6, w: 76, h: 32, t: 'Оружие', fn: () => game.state = 'weapons' },
+        { x: W - 184, y: 6, w: 72, h: 32, t: 'Скины', fn: () => game.state = 'shop' },
+        { x: W - 104, y: 6, w: 92, h: 32, t: 'Уровни', fn: () => game.state = 'levels' },
+      ];
+      for (const b of topBtns) {
+        ctx.fillStyle = '#1e293b'; ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.strokeStyle = '#64748b'; ctx.strokeRect(b.x, b.y, b.w, b.h);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center';
+        ctx.fillText(b.t, b.x + b.w / 2, b.y + 21); ctx.textAlign = 'left';
+      }
+
+      if (game.state === 'playing') {
+        const ab = abilityRects();
+        const labels = [['Q:Рыв', game.dashCd, '#38bdf8'], ['E:Щит', game.shieldCd, '#60a5fa'], ['Sh:Вол', game.novaCd, '#facc15']];
+        ab.forEach((r, i) => {
+          ctx.fillStyle = '#0f172a'; ctx.fillRect(r.x, r.y, r.w, r.h);
+          ctx.strokeStyle = labels[i][1] <= 0 ? labels[i][2] : '#475569'; ctx.lineWidth = 3; ctx.strokeRect(r.x, r.y, r.w, r.h);
+          ctx.fillStyle = labels[i][1] <= 0 ? labels[i][2] : '#94a3b8'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center';
+          ctx.fillText(labels[i][1] <= 0 ? labels[i][0] : labels[i][1].toFixed(1), r.x + r.w / 2, r.y + 40); ctx.textAlign = 'left';
+        });
+        for (const s of [game.leftStick, game.rightStick]) {
+          ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.arc(s.bx, s.by, 68, 0, Math.PI * 2); ctx.stroke();
+          ctx.fillStyle = 'rgba(147,197,253,0.55)'; ctx.beginPath(); ctx.arc(s.x, s.y, 24, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+
+      if (game.state === 'menu') {
+        ctx.fillStyle = 'rgba(2,6,23,0.78)'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#facc15'; ctx.font = 'bold 48px Arial'; ctx.textAlign = 'center';
+        ctx.fillText('СБОРЩИК МОНЕТ', W / 2, 220);
+        ctx.fillStyle = '#22c55e'; ctx.fillRect(W / 2 - 140, 290, 280, 60);
+        ctx.fillStyle = '#0f172a'; ctx.font = 'bold 26px Arial'; ctx.fillText('ИГРАТЬ', W / 2, 329);
+        ctx.textAlign = 'left';
+      } else if (game.state === 'weapons') {
+        ctx.fillStyle = 'rgba(2,6,23,0.88)'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#facc15'; ctx.font = 'bold 34px Arial'; ctx.textAlign = 'center';
+        ctx.fillText(`Магазин оружия  •  🪙 ${game.data.coins}`, W / 2, 130);
+        WEAPONS.forEach((w, i) => {
+          const x = 140 + i * 340, y = 200;
+          ctx.fillStyle = '#1e293b'; ctx.fillRect(x, y, 310, 220);
+          ctx.strokeStyle = game.data.weapon === w.id ? '#facc15' : '#64748b'; ctx.lineWidth = 3; ctx.strokeRect(x, y, 310, 220);
+          ctx.fillStyle = w.color; ctx.font = 'bold 28px Arial'; ctx.fillText(w.name, x + 155, y + 52);
+          ctx.fillStyle = '#fff'; ctx.font = '20px Arial'; ctx.fillText(`Патронов: ${w.ammo}`, x + 155, y + 98);
+          ctx.fillText(w.oneShot ? 'Урон: ВАНШОТ' : `Урон: ${w.dmg}`, x + 155, y + 132);
+          const owned = game.data.ownedWeapons.includes(w.id);
+          ctx.fillStyle = '#4ade80'; ctx.fillText(game.data.weapon === w.id ? 'Выбрано' : (owned ? 'Надеть' : `Купить: 🪙 ${w.price}`), x + 155, y + 185);
+        });
+        ctx.fillStyle = '#3b82f6'; ctx.fillRect(W / 2 - 110, 520, 220, 52);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial'; ctx.fillText('Назад', W / 2, 554); ctx.textAlign = 'left';
+      } else if (game.state === 'shop') {
+        ctx.fillStyle = 'rgba(2,6,23,0.88)'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#60a5fa'; ctx.font = 'bold 34px Arial'; ctx.textAlign = 'center';
+        ctx.fillText(`Магазин скинов  •  🪙 ${game.data.coins}`, W / 2, 110);
+        SKINS.forEach((s, i) => {
+          const x = 140 + (i % 4) * 255, y = 160 + Math.floor(i / 4) * 125;
+          ctx.fillStyle = '#1e293b'; ctx.fillRect(x, y, 235, 102);
+          drawSkin(x + 42, y + 51, 22, s);
+          const owned = game.data.owned.includes(s.id);
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 18px Arial'; ctx.textAlign = 'left'; ctx.fillText(s.name, x + 78, y + 40);
+          ctx.fillStyle = '#facc15'; ctx.font = '15px Arial'; ctx.fillText(game.data.skin === s.id ? 'Надет' : (owned ? 'Выбрать' : `🪙 ${s.price}`), x + 78, y + 70);
+        });
+        ctx.textAlign = 'center'; ctx.fillStyle = '#3b82f6'; ctx.fillRect(W / 2 - 110, 580, 220, 52);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial'; ctx.fillText('Назад', W / 2, 614); ctx.textAlign = 'left';
+      } else if (game.state === 'levels') {
+        ctx.fillStyle = 'rgba(2,6,23,0.88)'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#facc15'; ctx.font = 'bold 34px Arial'; ctx.textAlign = 'center';
+        ctx.fillText('Выбор уровня (1–20)', W / 2, 115);
+        for (let i = 0; i < 20; i++) {
+          const x = 230 + (i % 5) * 170, y = 165 + Math.floor(i / 5) * 105;
+          ctx.fillStyle = (i === 9 || i === 19) ? '#dc2626' : '#1e293b'; ctx.fillRect(x, y, 145, 82);
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Arial'; ctx.fillText(`Ур. ${i + 1}`, x + 72.5, y + 48);
+        }
+        ctx.fillStyle = '#3b82f6'; ctx.fillRect(W / 2 - 110, 605, 220, 50);
+        ctx.fillStyle = '#fff'; ctx.fillText('Назад', W / 2, 638); ctx.textAlign = 'left';
+      } else if (game.state === 'levelclear' || game.state === 'gameover' || game.state === 'victory') {
+        ctx.fillStyle = 'rgba(2,6,23,0.82)'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#facc15'; ctx.font = 'bold 42px Arial'; ctx.textAlign = 'center';
+        const title = game.state === 'victory' ? 'ПОБЕДА! ИМПЕРАТОР ПОВЕРЖЕН!' : (game.state === 'gameover' ? 'ПОРАЖЕНИЕ' : `УРОВЕНЬ ${game.level} ПРОЙДЕН!`);
+        ctx.fillText(title, W / 2, 260);
+        ctx.fillStyle = '#22c55e'; ctx.fillRect(W / 2 - 140, 320, 280, 58);
+        ctx.fillStyle = '#0f172a'; ctx.font = 'bold 24px Arial';
+        ctx.fillText(game.state === 'levelclear' ? 'ДАЛЕЕ' : 'ЗАНОВО', W / 2, 357); ctx.textAlign = 'left';
+      }
+    }
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      const p = toGameCoords(ev.clientX, ev.clientY);
+      if (game.state === 'menu' && p.x >= W / 2 - 140 && p.x <= W / 2 + 140 && p.y >= 290 && p.y <= 350) { startGame(1); return; }
+      if (game.state === 'weapons') {
+        WEAPONS.forEach((w, i) => {
+          const x = 140 + i * 340, y = 200;
+          if (p.x >= x && p.x <= x + 310 && p.y >= y && p.y <= y + 220) {
+            if (game.data.ownedWeapons.includes(w.id)) { game.data.weapon = w.id; syncWeapon(true); writeSave(game.data); }
+            else if (game.data.coins >= w.price) { game.data.coins -= w.price; game.data.ownedWeapons.push(w.id); game.data.weapon = w.id; syncWeapon(true); writeSave(game.data); }
+          }
+        });
+        if (p.x >= W / 2 - 110 && p.x <= W / 2 + 110 && p.y >= 520 && p.y <= 572) game.state = 'playing';
+        return;
+      }
+      if (game.state === 'shop') {
+        SKINS.forEach((s, i) => {
+          const x = 140 + (i % 4) * 255, y = 160 + Math.floor(i / 4) * 125;
+          if (p.x >= x && p.x <= x + 235 && p.y >= y && p.y <= y + 102) {
+            if (game.data.owned.includes(s.id)) { game.data.skin = s.id; writeSave(game.data); }
+            else if (game.data.coins >= s.price) { game.data.coins -= s.price; game.data.owned.push(s.id); game.data.skin = s.id; writeSave(game.data); }
+          }
+        });
+        if (p.x >= W / 2 - 110 && p.x <= W / 2 + 110 && p.y >= 580 && p.y <= 632) game.state = 'playing';
+        return;
+      }
+      if (game.state === 'levels') {
+        for (let i = 0; i < 20; i++) {
+          const x = 230 + (i % 5) * 170, y = 165 + Math.floor(i / 5) * 105;
+          if (p.x >= x && p.x <= x + 145 && p.y >= y && p.y <= y + 82) { startGame(i + 1); return; }
+        }
+        if (p.x >= W / 2 - 110 && p.x <= W / 2 + 110 && p.y >= 605 && p.y <= 655) game.state = 'playing';
+        return;
+      }
+      if ((game.state === 'levelclear' || game.state === 'gameover' || game.state === 'victory') && p.x >= W / 2 - 140 && p.x <= W / 2 + 140 && p.y >= 320 && p.y <= 378) {
+        if (game.state === 'levelclear') { buildLevel(game.level + 1); game.state = 'playing'; }
+        else startGame(1);
+        return;
+      }
+
+      if (p.y <= 46) {
+        if (p.x >= W - 268 && p.x <= W - 192) game.state = 'weapons';
+        else if (p.x >= W - 184 && p.x <= W - 112) game.state = 'shop';
+        else if (p.x >= W - 104 && p.x <= W - 12) game.state = 'levels';
+        return;
+      }
+      const ab = abilityRects();
+      if (p.x >= ab[0].x && p.x <= ab[0].x + ab[0].w && p.y >= ab[0].y && p.y <= ab[0].y + ab[0].h) { activateDash(); return; }
+      if (p.x >= ab[1].x && p.x <= ab[1].x + ab[1].w && p.y >= ab[1].y && p.y <= ab[1].y + ab[1].h) { activateShield(); return; }
+      if (p.x >= ab[2].x && p.x <= ab[2].x + ab[2].w && p.y >= ab[2].y && p.y <= ab[2].y + ab[2].h) { activateNova(); return; }
+
+      if (p.x < W * 0.5) { game.leftStick.active = true; game.leftStick.id = ev.pointerId; game.leftStick.bx = game.leftStick.x = p.x; game.leftStick.by = game.leftStick.y = p.y; }
+      else { game.rightStick.active = true; game.rightStick.id = ev.pointerId; game.rightStick.bx = game.rightStick.x = p.x; game.rightStick.by = game.rightStick.y = p.y; shoot(); }
+    });
+
+    window.addEventListener('pointermove', (ev) => {
+      const p = toGameCoords(ev.clientX, ev.clientY);
+      if (game.leftStick.active && game.leftStick.id === ev.pointerId) {
+        const dx = p.x - game.leftStick.bx, dy = p.y - game.leftStick.by, d = Math.hypot(dx, dy), r = 68;
+        const cl = Math.min(d, r), a = Math.atan2(dy, dx);
+        game.leftStick.x = game.leftStick.bx + Math.cos(a) * cl; game.leftStick.y = game.leftStick.by + Math.sin(a) * cl;
+        game.leftStick.mag = clamp(d / r, 0, 1); game.leftStick.vx = Math.cos(a) * game.leftStick.mag; game.leftStick.vy = Math.sin(a) * game.leftStick.mag;
+      }
+      if (game.rightStick.active && game.rightStick.id === ev.pointerId) {
+        const dx = p.x - game.rightStick.bx, dy = p.y - game.rightStick.by, d = Math.hypot(dx, dy), r = 68;
+        const cl = Math.min(d, r), a = Math.atan2(dy, dx);
+        game.rightStick.x = game.rightStick.bx + Math.cos(a) * cl; game.rightStick.y = game.rightStick.by + Math.sin(a) * cl;
+        game.rightStick.mag = clamp(d / r, 0, 1); game.rightStick.vx = Math.cos(a) * game.rightStick.mag; game.rightStick.vy = Math.sin(a) * game.rightStick.mag;
+      } else if (game.state === 'playing' && ev.pointerType === 'mouse' && p.y > 46) {
+        game.aim = Math.atan2(p.y - game.py, p.x - game.px);
+      }
+    });
+
+    window.addEventListener('pointerup', (ev) => {
+      if (game.leftStick.id === ev.pointerId) { game.leftStick.active = false; game.leftStick.vx = game.leftStick.vy = game.leftStick.mag = 0; }
+      if (game.rightStick.id === ev.pointerId) { game.rightStick.active = false; game.rightStick.vx = game.rightStick.vy = game.rightStick.mag = 0; }
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      game.keys[ev.code] = true;
+      if (ev.code === 'KeyR') startReload();
+      if (ev.code === 'KeyQ') activateDash();
+      if (ev.code === 'KeyE') activateShield();
+      if (ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') activateNova();
+    });
+    window.addEventListener('keyup', (ev) => { game.keys[ev.code] = false; });
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - last) / 1000); last = now;
+      update(dt); draw(); requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
